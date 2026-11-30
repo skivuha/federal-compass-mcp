@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -33,11 +34,17 @@ async function lookup(url, { waitForRecord = false, timeout = 60_000 } = {}) {
         cache: 'no-store',
         signal: AbortSignal.timeout(Math.max(1, Math.min(10_000, deadline - Date.now()))),
       });
-      if (response.ok) return await response.json();
     } catch (error) {
       last = error.message;
     }
-    if (response && !response.ok) {
+    if (response?.ok) {
+      const record = await response.json();
+      if (!record || typeof record !== 'object' || Array.isArray(record)) {
+        throw new Error(`Invalid registry record at ${url}`);
+      }
+      return record;
+    }
+    if (response) {
       const status = response.status;
       if (status === 404 && !waitForRecord) return null;
       if (![404, 408, 429].includes(status) && status < 500) throw new Error(`GET ${url}: HTTP ${status}`);
@@ -57,10 +64,13 @@ export async function publishNpm(pkg, run = command) {
   let record = await lookup(url);
   if (!record) {
     try {
-      run('npm', ['publish', artifact.filename, '--provenance', '--access', 'public']);
+      run('npm', ['publish', artifact.filename, '--provenance', '--access', 'public', '--fetch-retries=0']);
     } catch (error) {
-      // Another run may have submitted this immutable version before it became visible.
-      if (!/EPUBLISHCONFLICT|cannot publish over (?:the )?previously published versions/i.test(error.message)) throw error;
+      // A conflict or lost response can follow an accepted PUT. Only perform reads from here.
+      const conflict = /EPUBLISHCONFLICT|cannot publish over (?:the )?previously published versions/i;
+      if (!conflict.test(error.message) && !networkError.test(error.message) &&
+          !/\bE(?:408|429|5\d\d)\b/.test(error.message)) throw error;
+      console.log('npm did not confirm the submission. Checking public tarball integrity.');
     }
     record = await lookup(url, { waitForRecord: true, timeout: 600_000 });
   }
@@ -71,21 +81,38 @@ export async function publishNpm(pkg, run = command) {
   console.log(`Verified npm release ${pkg.name}@${pkg.version}`);
 }
 
+function installPackages(packages) {
+  if (!Array.isArray(packages)) return packages;
+  return packages.map(({ environmentVariables, ...entry }) => {
+    // The registry omits the legacy 'required' property. The schema uses 'isRequired'.
+    if (environmentVariables) {
+      entry.environmentVariables = environmentVariables.map(({ required, ...variable }) => variable);
+    }
+    return entry;
+  });
+}
+
 function checkMcp(record, manifest) {
-  const entry = record.server?.packages?.find(p => p.registryType === 'npm');
   if (record.server?.name !== manifest.name || record.server.version !== manifest.version ||
-      entry?.identifier !== manifest.packages[0].identifier || entry.version !== manifest.version ||
+      !isDeepStrictEqual(installPackages(record.server.packages), installPackages(manifest.packages)) ||
+      !isDeepStrictEqual(record.server.remotes ?? [], manifest.remotes ?? []) ||
       record._meta?.['io.modelcontextprotocol.registry/official']?.status !== 'active') {
     throw new Error('Existing MCP Registry record does not match this active npm release');
   }
   console.log(`Verified MCP Registry release ${manifest.name}@${manifest.version}`);
 }
 
+const networkError = /connection reset|connection refused|ECONNRESET|ECONNREFUSED|EAI_AGAIN|timed? ?out|ETIMEDOUT|temporary failure|unexpected EOF|context deadline exceeded/i;
+
 function temporaryPublishError(message) {
   const status = /server returned status (\d{3})/i.exec(message)?.[1];
-  if (status === '400') return /NPM package .* exists, but version .* was not found \(status: 404\)/i.test(message);
+  if (status === '400') {
+    return /NPM package .* exists, but version .* was not found \(status: 404\)/i.test(message) ||
+      /NPM (?:rate-limited the metadata request|upstream error fetching metadata|could not confirm package).*Likely transient, retry later/i.test(message) ||
+      (/failed to fetch package metadata from NPM/i.test(message) && networkError.test(message));
+  }
   if (status) return ['408', '429'].includes(status) || /^5\d\d$/.test(status);
-  return /connection reset|connection refused|timed? ?out|ETIMEDOUT|temporary failure|unexpected EOF|context deadline exceeded/i.test(message);
+  return networkError.test(message);
 }
 
 export async function publishMcp(manifest, run = command) {
@@ -97,8 +124,17 @@ export async function publishMcp(manifest, run = command) {
     try {
       run('./mcp-publisher', ['publish']);
     } catch (error) {
-      if (!/server returned status 409\b/i.test(error.message)) {
-        if (attempt === 5 || !temporaryPublishError(error.message)) throw error;
+      const duplicate = /server returned status 409\b/i.test(error.message) ||
+        (/server returned status 400\b/i.test(error.message) &&
+         error.message.includes(`cannot publish duplicate version: ${manifest.name}@${manifest.version} already exists`));
+      if (!duplicate) {
+        if (!temporaryPublishError(error.message)) throw error;
+        if (attempt === 5) {
+          // Even the final write may have succeeded before the client lost its response.
+          const existing = await lookup(url);
+          if (existing) return checkMcp(existing, manifest);
+          throw error;
+        }
         const delay = 15 * 2 ** (attempt - 1);
         console.log(`MCP publish attempt ${attempt} failed temporarily. Retrying in ${delay}s.`);
         await sleep(delay * 1000);
