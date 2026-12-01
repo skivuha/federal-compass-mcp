@@ -32,4 +32,6 @@ Get a free key at [developer.usajobs.gov](https://developer.usajobs.gov/apireque
 
 ## Reporting Issues
 
-Use [GitHub Issues](https://github.com/skivuha/federal-compass-mcp/issues) with the provided templates.
+For security vulnerabilities, follow the private reporting instructions in the [security policy](SECURITY.md).
+
+For ordinary bugs and feature requests, use the [GitHub Issues templates](https://github.com/skivuha/federal-compass-mcp/issues/new/choose).
