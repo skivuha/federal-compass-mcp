@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.12](https://github.com/skivuha/federal-compass-mcp/compare/federal-compass-mcp-v0.1.11...federal-compass-mcp-v0.1.12) (2026-12-01)
+
+
+### Bug Fixes
+
+* wait for npm and resume MCP Registry publication ([#135](https://github.com/skivuha/federal-compass-mcp/issues/135)) ([fbd0f34](https://github.com/skivuha/federal-compass-mcp/commit/fbd0f34300d0e63d1ff9775c7a07dd9bf8a08482))
+
 ## [0.1.11](https://github.com/skivuha/federal-compass-mcp/compare/federal-compass-mcp-v0.1.10...federal-compass-mcp-v0.1.11) (2026-11-18)
 
 
